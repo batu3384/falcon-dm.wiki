@@ -4,16 +4,15 @@
 
 | Route | Handler | Notes |
 |-------|---------|-------|
-| HTTP(S) | Rust engine | Multi-connection range downloads when server supports `Accept-Ranges`; resumes with parallel ranges when `.falcon.part` exists and remaining bytes ≥ ~512 KB; DNS-pinned clients; single-connection fallback |
-| HLS (`.m3u8`) | Rust segments + ffmpeg mux | Parallel segment fetch; proxy + speed limit; deterministic temp dir `hls-{id}` with segment resume |
-| YouTube | yt-dlp | Watch URL + optional `format` field; global proxy/speed limit; browser cookies opt-in only |
-| Legacy / special | aria2c sidecar | Session recovery and compatibility |
+| HTTP(S) | Rust engine | Multi-connection range downloads when the server supports `Accept-Ranges`; every connection writes at its own offset in one hidden `.falcon.part` file and per-range progress persists in a `.falcon.state` sidecar, so pause, crash, retry and restart all resume byte-exactly in parallel. DNS-pinned clients; single-connection fallback (no resume) when ranges are unsupported |
+| HLS (`.m3u8`) | Rust segments + ffmpeg mux | Parallel MPEG-TS segment fetch; proxy + speed limit; deterministic temp dir `hls-{id}` with segment resume. Encrypted, fMP4, byte-range and split-audio playlists are handed to yt-dlp; live playlists are refused |
+| YouTube | yt-dlp | Watch URL + optional `format` field; global proxy/speed limit; real progress from output templates; browser cookies opt-in only |
 
 ## Queue
 
 `QueueManager` polls every 500ms, limits concurrency with atomics, and cancels in-flight jobs via `tokio::sync::watch`. State persists in SQLite (WAL mode).
 
-**Scheduler:** optional start/stop time window gates new work. Shutdown-after-complete and dial-up modes are **not** implemented.
+**Scheduler:** optional start/stop time window (overnight ranges work). Outside the window running workers are asked to stop, flush their resume state and go back to **Queued**; they continue from the same byte when the window opens. The queue tick never waits on a worker, and a stop is given up after a 15 s grace so a stuck worker cannot block the row forever. Shutdown-after-complete and dial-up modes are **not** implemented.
 
 ## Local API
 
@@ -21,10 +20,13 @@ Axum on `http://127.0.0.1:14201`:
 
 | Endpoint | Purpose |
 |----------|---------|
-| `GET /api/health` | Liveness |
-| `POST /api/pair` | Extension pairing |
-| `POST /api/intercept` | Hijacked / media download |
+| `GET /api/health` | Liveness (unauthenticated, loopback only, `protocol: 2`) |
+| `POST /api/pair` | Extension pairing by 6-digit code |
+| `POST /api/ping` | Authenticated liveness for a paired extension |
+| `GET /api/downloads` | Live download rows for the popup |
+| `POST /api/intercept` | Captured / media download |
 | `POST /api/add` | Direct URL enqueue (grabber batch, context menu) |
+| `POST /api/upload` | Blob media (32 MB cap, token + Origin) |
 
 All mutating requests require `X-Falcon-Token` and an allowed extension `Origin`.
 
@@ -37,20 +39,22 @@ Enqueue uses an immediate SQLite transaction: if the same URL is already active 
 | Setting | Effect |
 |---------|--------|
 | **Max concurrent downloads** | Queue slot count |
-| **Max connections per server** | HTTP range segments and HLS segment concurrency (1–16) |
+| **Connections per file** | HTTP range segments and HLS segment concurrency (1–16, default 8) |
 | **Speed limit (KB/s)** | HTTP (single + parallel + resume), HLS segments, yt-dlp (`--limit-rate`) |
 | **Proxy** | HTTP, HLS, yt-dlp |
 | **yt-dlp path** | Custom binary; empty = PATH + common locations |
 | **Use browser cookies for yt-dlp** | Off by default; passes `Cookie` header to yt-dlp when enabled |
-| **Download profiles** | Per-site UA, referrer, cookies (HTTPS only), save subdir |
-| **Scheduler** | Active window for queue processing |
+| **Download profiles** | Per-site UA, referrer, cookies (HTTPS only, encrypted at rest), save subdir |
+| **Scheduler** | Active window for new work; in-flight stop grace 15 s before the row is demoted |
 
 ## Extension integration
 
+YouTube watch/Shorts pages load a static MV3 `content_scripts` entry. Other sites inject on demand via `chrome.scripting.executeScript`. The `tabs` permission is not requested (`<all_urls>` covers tab URL).
+
 | Control | Behavior |
 |---------|----------|
-| **Pause** (popup) | Disables automatic download hijack; browser saves natively |
-| **Block when offline** (popup/options) | On hijack failure, `cancel: true` instead of fail-open browser download |
+| **Send browser downloads to Falcon DM** (popup/options) | Off disables automatic capture; the browser saves natively |
+| **Let Chrome download when Falcon DM is closed** (options) | Off by default: a capture that cannot reach the app is cancelled. On: the browser re-downloads it instead |
 | **Link grabber batch** | Up to 100 URLs per send; partial per-item results |
 
 Manual actions (context menu, media overlay, paste URL) always show an error notification on failure; they do not use the hijack fail-closed path.
